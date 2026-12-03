@@ -15,6 +15,8 @@ import {
   MasteryRow,
   buildSmartDailyPlan,
 } from "@/lib/dailyPlan";
+import { MINI_LESSONS } from "@/lib/lessons";
+import MiniLessonCard from "@/components/MiniLessonCard";
 import { supabase } from "@/lib/supabase";
 import {
   speakText,
@@ -68,6 +70,7 @@ export default function PracticePage() {
   const [mode, setMode] = useState<"smart" | "manual">("smart");
   const [smartPlan, setSmartPlan] = useState<DailyPlanResult | null>(null);
   const [planIndex, setPlanIndex] = useState(0);
+  const [showLesson, setShowLesson] = useState(true);
 
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [voices, setVoices] = useState<FriendlyVoice[]>([]);
@@ -99,7 +102,11 @@ export default function PracticePage() {
     }
   };
 
-  const startSmartSession = (rows: MasteryRow[], goal: number) => {
+  const startSmartSession = (
+    rows: MasteryRow[],
+    goal: number,
+    openLesson = true,
+  ) => {
     clearAutoNextTimer();
     stopSpeaking();
     const plan = buildSmartDailyPlan(rows, goal);
@@ -114,6 +121,7 @@ export default function PracticePage() {
     setSkillStats({});
     setStreak(0);
     setSessionComplete(false);
+    setShowLesson(openLesson);
   };
 
   useEffect(() => {
@@ -171,7 +179,7 @@ export default function PracticePage() {
 
       setDailyGoal(goal);
       setMasteryRows(rows);
-      startSmartSession(rows, goal);
+      startSmartSession(rows, goal, true);
     };
 
     loadStudentAndPlan();
@@ -188,13 +196,13 @@ export default function PracticePage() {
     feedback.type === "solution";
 
   useEffect(() => {
-    if (!sessionComplete && !isLocked && question) {
+    if (!showLesson && !sessionComplete && !isLocked && question) {
       const focusTimer = setTimeout(() => {
         inputRef.current?.focus();
       }, 50);
       return () => clearTimeout(focusTimer);
     }
-  }, [question, isLocked, sessionComplete, feedback.type]);
+  }, [showLesson, question, isLocked, sessionComplete, feedback.type]);
 
   const toggleVoice = () => {
     const next = !voiceEnabled;
@@ -223,13 +231,14 @@ export default function PracticePage() {
   const switchToMode = (nextMode: "smart" | "manual") => {
     setMode(nextMode);
     if (nextMode === "smart") {
-      startSmartSession(masteryRows, dailyGoal);
+      startSmartSession(masteryRows, dailyGoal, true);
     } else {
       setTotalAnswered(0);
       setTotalCorrect(0);
       setSkillStats({});
       setStreak(0);
       setSessionComplete(false);
+      setShowLesson(true);
       loadManualQuestion(selectedSkill, false);
     }
   };
@@ -241,6 +250,7 @@ export default function PracticePage() {
     setSkillStats({});
     setStreak(0);
     setSessionComplete(false);
+    setShowLesson(true);
     loadManualQuestion(skill, false);
   };
 
@@ -298,7 +308,6 @@ export default function PracticePage() {
     const newAccuracy = Math.round((skillCorrect / skillTotal) * 100);
     const existingRow = masteryRows.find((r) => r.skill_id === q.skillId);
 
-    // Keep mastered status if it was already mastered and accuracy stays strong
     const status: "learning" | "developing" | "mastered" =
       existingRow?.status === "mastered" && newAccuracy >= 70
         ? "mastered"
@@ -329,7 +338,6 @@ export default function PracticePage() {
       { onConflict: "student_id,skill_id" },
     );
 
-    // Update local mastery cache so the next Smart Plan reflects this session
     setMasteryRows((prev) => {
       const others = prev.filter((r) => r.skill_id !== q.skillId);
       return [
@@ -492,6 +500,13 @@ export default function PracticePage() {
   const currentPlanItem: DailyPlanItem | null =
     mode === "smart" && smartPlan ? (smartPlan.items[planIndex] ?? null) : null;
 
+  // Pick the lesson matching the active question (or the focus skill before starting)
+  const activeLessonSkillId: SkillId =
+    showLesson && mode === "smart" && smartPlan
+      ? smartPlan.focusSkill.id
+      : (question?.skillId ?? selectedSkill);
+  const activeLesson = MINI_LESSONS[activeLessonSkillId];
+
   const tagStyle = (tag: DailyPlanItem["tag"]) => {
     if (tag === "Review")
       return "bg-sky-100 text-sky-800 border border-sky-200";
@@ -587,7 +602,29 @@ export default function PracticePage() {
               </button>
             </div>
 
-            {mode === "smart" && smartPlan && (
+            {!sessionComplete && (
+              <button
+                type="button"
+                onClick={() => {
+                  stopSpeaking();
+                  setShowLesson((prev) => !prev);
+                }}
+                className="px-3.5 py-1.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 text-xs font-extrabold hover:bg-indigo-100 transition cursor-pointer"
+              >
+                {showLesson ? "Skip to Practice →" : "📖 Mini-Lesson"}
+              </button>
+            )}
+          </div>
+
+          {mode === "smart" && smartPlan ? (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-sm text-slate-600">
+                Focus skill:{" "}
+                <strong className="text-indigo-700">
+                  Level {smartPlan.focusSkill.level} —{" "}
+                  {smartPlan.focusSkill.label}
+                </strong>
+              </p>
               <div className="flex flex-wrap gap-1.5 text-xs font-bold">
                 {smartPlan.reviewCount > 0 && (
                   <span className="px-2.5 py-1 rounded-full bg-sky-50 text-sky-700">
@@ -603,17 +640,7 @@ export default function PracticePage() {
                   </span>
                 )}
               </div>
-            )}
-          </div>
-
-          {mode === "smart" && smartPlan ? (
-            <p className="text-sm text-slate-600">
-              Focus skill:{" "}
-              <strong className="text-indigo-700">
-                Level {smartPlan.focusSkill.level} —{" "}
-                {smartPlan.focusSkill.label}
-              </strong>
-            </p>
+            </div>
           ) : (
             <div className="flex flex-wrap items-center gap-3">
               <label
@@ -638,7 +665,7 @@ export default function PracticePage() {
           )}
         </section>
 
-        {/* Session Complete Screen OR Active Practice Card */}
+        {/* Mini-Lesson OR Session Complete OR Active Practice Card */}
         {sessionComplete ? (
           <section className="bg-white p-8 rounded-3xl shadow-md border-2 border-emerald-200 text-center space-y-5">
             <div className="text-6xl">🎉</div>
@@ -656,7 +683,7 @@ export default function PracticePage() {
                 type="button"
                 onClick={() =>
                   mode === "smart"
-                    ? startSmartSession(masteryRows, dailyGoal)
+                    ? startSmartSession(masteryRows, dailyGoal, true)
                     : handleSkillChange(selectedSkill)
                 }
                 className="px-6 py-3.5 rounded-2xl bg-indigo-600 text-white font-bold text-base hover:bg-indigo-700 transition cursor-pointer"
@@ -673,6 +700,14 @@ export default function PracticePage() {
               </Link>
             </div>
           </section>
+        ) : showLesson && activeLesson ? (
+          <MiniLessonCard
+            key={activeLesson.skillId}
+            lesson={activeLesson}
+            voiceEnabled={voiceEnabled}
+            selectedVoice={selectedVoice}
+            onStartPractice={() => setShowLesson(false)}
+          />
         ) : (
           question && (
             <section className="bg-white p-6 sm:p-8 rounded-3xl shadow-md border-2 border-indigo-100 space-y-6">
