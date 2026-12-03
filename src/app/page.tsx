@@ -8,6 +8,13 @@ import {
   generateQuestion,
   checkAnswer,
 } from "@/lib/mathEngine";
+import {
+  CURRICULUM_SKILLS,
+  DailyPlanItem,
+  DailyPlanResult,
+  MasteryRow,
+  buildSmartDailyPlan,
+} from "@/lib/dailyPlan";
 import { supabase } from "@/lib/supabase";
 import {
   speakText,
@@ -15,19 +22,6 @@ import {
   getFriendlyVoices,
   FriendlyVoice,
 } from "@/lib/voice";
-
-const SKILLS: { id: SkillId; label: string; level: number }[] = [
-  { id: "L1_COUNT_10", label: "Counting objects (1–10)", level: 1 },
-  { id: "L1_COMPARE_10", label: "Comparing numbers (>, <, =)", level: 1 },
-  { id: "L1_ZERO", label: "Understanding zero", level: 1 },
-  { id: "L2_ADD_10", label: "Addition within 10", level: 2 },
-  { id: "L2_SUB_10", label: "Subtraction within 10", level: 2 },
-  { id: "L2_PLACE_VAL", label: "Place value (tens & ones)", level: 2 },
-  { id: "L2_ADD_20", label: "Addition within 20", level: 2 },
-  { id: "L2_SUB_20", label: "Subtraction within 20", level: 2 },
-  { id: "L3_REP_ADD", label: "Repeated addition", level: 3 },
-  { id: "L3_MULT_5", label: "Multiplication (1s, 2s, 5s)", level: 3 },
-];
 
 function VisualMathHelper({ prompt }: { prompt: string }) {
   const addMatch = prompt.match(/(\d+)\s*\+\s*(\d+)/);
@@ -69,6 +63,12 @@ export default function PracticePage() {
   const [studentId, setStudentId] = useState<string | null>(null);
   const [studentName, setStudentName] = useState<string | null>(null);
   const [dailyGoal, setDailyGoal] = useState(10);
+  const [masteryRows, setMasteryRows] = useState<MasteryRow[]>([]);
+
+  const [mode, setMode] = useState<"smart" | "manual">("smart");
+  const [smartPlan, setSmartPlan] = useState<DailyPlanResult | null>(null);
+  const [planIndex, setPlanIndex] = useState(0);
+
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [voices, setVoices] = useState<FriendlyVoice[]>([]);
   const [selectedVoice, setSelectedVoice] = useState<string>("");
@@ -84,6 +84,9 @@ export default function PracticePage() {
 
   const [totalAnswered, setTotalAnswered] = useState(0);
   const [totalCorrect, setTotalCorrect] = useState(0);
+  const [skillStats, setSkillStats] = useState<
+    Record<string, { total: number; correct: number }>
+  >({});
   const [points, setPoints] = useState(0);
   const [streak, setStreak] = useState(0);
   const [isLoadingHint, setIsLoadingHint] = useState(false);
@@ -96,6 +99,23 @@ export default function PracticePage() {
     }
   };
 
+  const startSmartSession = (rows: MasteryRow[], goal: number) => {
+    clearAutoNextTimer();
+    stopSpeaking();
+    const plan = buildSmartDailyPlan(rows, goal);
+    setSmartPlan(plan);
+    setPlanIndex(0);
+    setQuestion(plan.items[0]?.question ?? generateQuestion("L1_COUNT_10"));
+    setAnswer("");
+    setAttemptsOnCurrent(0);
+    setFeedback({ type: "idle", message: "" });
+    setTotalAnswered(0);
+    setTotalCorrect(0);
+    setSkillStats({});
+    setStreak(0);
+    setSessionComplete(false);
+  };
+
   useEffect(() => {
     const id = localStorage.getItem("activeStudentId");
     const name = localStorage.getItem("activeStudentName");
@@ -105,19 +125,6 @@ export default function PracticePage() {
     setStudentName(name);
     if (savedVoice !== null) {
       setVoiceEnabled(savedVoice === "true");
-    }
-
-    if (id) {
-      supabase
-        .from("students")
-        .select("daily_question_goal")
-        .eq("id", id)
-        .single()
-        .then(({ data }) => {
-          if (data?.daily_question_goal) {
-            setDailyGoal(data.daily_question_goal);
-          }
-        });
     }
 
     const loadVoices = () => {
@@ -136,6 +143,39 @@ export default function PracticePage() {
       window.speechSynthesis.onvoiceschanged = loadVoices;
     }
 
+    const loadStudentAndPlan = async () => {
+      let goal = 10;
+      let rows: MasteryRow[] = [];
+
+      if (id) {
+        const [{ data: studentData }, { data: masteryData }] =
+          await Promise.all([
+            supabase
+              .from("students")
+              .select("daily_question_goal")
+              .eq("id", id)
+              .single(),
+            supabase
+              .from("mastery_records")
+              .select("skill_id, status, accuracy_pct, last_practiced_at")
+              .eq("student_id", id),
+          ]);
+
+        if (studentData?.daily_question_goal) {
+          goal = studentData.daily_question_goal;
+        }
+        if (masteryData) {
+          rows = masteryData as MasteryRow[];
+        }
+      }
+
+      setDailyGoal(goal);
+      setMasteryRows(rows);
+      startSmartSession(rows, goal);
+    };
+
+    loadStudentAndPlan();
+
     return () => {
       clearAutoNextTimer();
       stopSpeaking();
@@ -147,7 +187,6 @@ export default function PracticePage() {
     feedback.type === "correct" ||
     feedback.type === "solution";
 
-  // Keep cursor automatically focused in the answer box whenever input is active
   useEffect(() => {
     if (!sessionComplete && !isLocked && question) {
       const focusTimer = setTimeout(() => {
@@ -168,7 +207,7 @@ export default function PracticePage() {
     }
   };
 
-  const loadNextQuestion = (skill: SkillId, speakPrompt = false) => {
+  const loadManualQuestion = (skill: SkillId, speakPrompt = false) => {
     clearAutoNextTimer();
     stopSpeaking();
     const nextQ = generateQuestion(skill);
@@ -181,22 +220,59 @@ export default function PracticePage() {
     }
   };
 
-  useEffect(() => {
-    loadNextQuestion(selectedSkill, false);
-  }, [selectedSkill]);
+  const switchToMode = (nextMode: "smart" | "manual") => {
+    setMode(nextMode);
+    if (nextMode === "smart") {
+      startSmartSession(masteryRows, dailyGoal);
+    } else {
+      setTotalAnswered(0);
+      setTotalCorrect(0);
+      setSkillStats({});
+      setStreak(0);
+      setSessionComplete(false);
+      loadManualQuestion(selectedSkill, false);
+    }
+  };
 
   const handleSkillChange = (skill: SkillId) => {
-    clearAutoNextTimer();
     setSelectedSkill(skill);
     setTotalAnswered(0);
     setTotalCorrect(0);
+    setSkillStats({});
     setStreak(0);
     setSessionComplete(false);
+    loadManualQuestion(skill, false);
   };
 
-  const handleNextStep = () => {
+  const advanceToNext = (updatedTotalAnswered: number) => {
     clearAutoNextTimer();
-    if (totalAnswered >= dailyGoal) {
+
+    if (mode === "smart" && smartPlan) {
+      const nextIdx = planIndex + 1;
+      if (nextIdx >= smartPlan.items.length) {
+        setSessionComplete(true);
+        if (voiceEnabled) {
+          speakText(
+            `You did it${studentName ? `, ${studentName}` : ""}! You finished today's smart math plan. Great job!`,
+            selectedVoice,
+          );
+        }
+      } else {
+        stopSpeaking();
+        const nextItem = smartPlan.items[nextIdx];
+        setPlanIndex(nextIdx);
+        setQuestion(nextItem.question);
+        setAnswer("");
+        setAttemptsOnCurrent(0);
+        setFeedback({ type: "idle", message: "" });
+        if (voiceEnabled) {
+          speakText(nextItem.question.prompt, selectedVoice);
+        }
+      }
+      return;
+    }
+
+    if (updatedTotalAnswered >= dailyGoal) {
       setSessionComplete(true);
       if (voiceEnabled) {
         speakText(
@@ -205,7 +281,7 @@ export default function PracticePage() {
         );
       }
     } else {
-      loadNextQuestion(selectedSkill, true);
+      loadManualQuestion(selectedSkill, true);
     }
   };
 
@@ -214,18 +290,23 @@ export default function PracticePage() {
     studentAnswer: string,
     isCorrect: boolean,
     hintsUsed: number,
-    newTotal: number,
-    newCorrect: number,
+    skillTotal: number,
+    skillCorrect: number,
   ) => {
     if (!studentId) return;
 
-    const newAccuracy = Math.round((newCorrect / newTotal) * 100);
+    const newAccuracy = Math.round((skillCorrect / skillTotal) * 100);
+    const existingRow = masteryRows.find((r) => r.skill_id === q.skillId);
+
+    // Keep mastered status if it was already mastered and accuracy stays strong
     const status: "learning" | "developing" | "mastered" =
-      newTotal >= Math.min(8, dailyGoal) && newAccuracy >= 80
+      existingRow?.status === "mastered" && newAccuracy >= 70
         ? "mastered"
-        : newTotal >= 3 && newAccuracy >= 60
-          ? "developing"
-          : "learning";
+        : skillTotal >= Math.min(5, dailyGoal) && newAccuracy >= 80
+          ? "mastered"
+          : skillTotal >= 2 && newAccuracy >= 60
+            ? "developing"
+            : "learning";
 
     await supabase.from("attempts").insert({
       student_id: studentId,
@@ -236,20 +317,39 @@ export default function PracticePage() {
       hints_used: hintsUsed,
     });
 
+    const nowIso = new Date().toISOString();
     await supabase.from("mastery_records").upsert(
       {
         student_id: studentId,
         skill_id: q.skillId,
         status,
         accuracy_pct: newAccuracy,
-        last_practiced_at: new Date().toISOString(),
+        last_practiced_at: nowIso,
       },
       { onConflict: "student_id,skill_id" },
     );
 
-    if (status === "mastered" && newTotal === Math.min(8, dailyGoal)) {
+    // Update local mastery cache so the next Smart Plan reflects this session
+    setMasteryRows((prev) => {
+      const others = prev.filter((r) => r.skill_id !== q.skillId);
+      return [
+        ...others,
+        {
+          skill_id: q.skillId,
+          status,
+          accuracy_pct: newAccuracy,
+          last_practiced_at: nowIso,
+        },
+      ];
+    });
+
+    if (
+      status === "mastered" &&
+      existingRow?.status !== "mastered" &&
+      skillTotal === Math.min(5, dailyGoal)
+    ) {
       const skillTitle =
-        SKILLS.find((s) => s.id === q.skillId)?.label ?? q.skillId;
+        CURRICULUM_SKILLS.find((s) => s.id === q.skillId)?.label ?? q.skillId;
       await supabase.from("rewards").insert({
         student_id: studentId,
         badge_type: `Mastered: ${skillTitle}`,
@@ -266,6 +366,21 @@ export default function PracticePage() {
     if (isRight) {
       const newTotal = totalAnswered + 1;
       const newCorrect = totalCorrect + 1;
+      const prevSkill = skillStats[question.skillId] ?? {
+        total: 0,
+        correct: 0,
+      };
+      const nextSkillTotal = prevSkill.total + 1;
+      const nextSkillCorrect = prevSkill.correct + 1;
+
+      setSkillStats((prev) => ({
+        ...prev,
+        [question.skillId]: {
+          total: nextSkillTotal,
+          correct: nextSkillCorrect,
+        },
+      }));
+
       const praise =
         attemptsOnCurrent === 0
           ? "🌟 Awesome work! You got it right on the first try!"
@@ -279,20 +394,9 @@ export default function PracticePage() {
 
       if (voiceEnabled) speakText(praise, selectedVoice);
 
-      // Automatically move to the next question after a brief celebration pause
       clearAutoNextTimer();
       autoNextTimerRef.current = setTimeout(() => {
-        if (newTotal >= dailyGoal) {
-          setSessionComplete(true);
-          if (voiceEnabled) {
-            speakText(
-              `You did it${studentName ? `, ${studentName}` : ""}! You finished all ${dailyGoal} questions. Great job!`,
-              selectedVoice,
-            );
-          }
-        } else {
-          loadNextQuestion(selectedSkill, true);
-        }
+        advanceToNext(newTotal);
       }, 1400);
 
       await saveProgressToSupabase(
@@ -300,8 +404,8 @@ export default function PracticePage() {
         answer,
         true,
         attemptsOnCurrent,
-        newTotal,
-        newCorrect,
+        nextSkillTotal,
+        nextSkillCorrect,
       );
       return;
     }
@@ -318,14 +422,14 @@ export default function PracticePage() {
         message: "🤖 AI Tutor is thinking of a helpful hint...",
       });
 
-      const skillObj = SKILLS.find((s) => s.id === selectedSkill);
+      const skillObj = CURRICULUM_SKILLS.find((s) => s.id === question.skillId);
 
       try {
         const res = await fetch("/api/tutor", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            skillLabel: skillObj?.label ?? selectedSkill,
+            skillLabel: skillObj?.label ?? question.skillId,
             questionPrompt: question.prompt,
             correctAnswer: question.correctAnswer,
             studentAnswer: answer,
@@ -346,6 +450,20 @@ export default function PracticePage() {
       }
     } else {
       const newTotal = totalAnswered + 1;
+      const prevSkill = skillStats[question.skillId] ?? {
+        total: 0,
+        correct: 0,
+      };
+      const nextSkillTotal = prevSkill.total + 1;
+
+      setSkillStats((prev) => ({
+        ...prev,
+        [question.skillId]: {
+          total: nextSkillTotal,
+          correct: prevSkill.correct,
+        },
+      }));
+
       const solutionMsg = `Good effort! The correct answer is ${question.correctAnswer}. ${question.hintContext}`;
       setTotalAnswered(newTotal);
       setFeedback({ type: "solution", message: solutionMsg });
@@ -357,23 +475,36 @@ export default function PracticePage() {
         answer,
         false,
         2,
-        newTotal,
-        totalCorrect,
+        nextSkillTotal,
+        prevSkill.correct,
       );
     }
   };
 
+  const sessionTotal =
+    mode === "smart" && smartPlan ? smartPlan.items.length : dailyGoal;
   const accuracy =
     totalAnswered > 0 ? Math.round((totalCorrect / totalAnswered) * 100) : 0;
   const progressPct = Math.min(
     100,
-    Math.round((totalAnswered / dailyGoal) * 100),
+    Math.round((totalAnswered / Math.max(1, sessionTotal)) * 100),
   );
-  const isMastered = totalAnswered >= Math.min(8, dailyGoal) && accuracy >= 80;
+  const currentPlanItem: DailyPlanItem | null =
+    mode === "smart" && smartPlan ? (smartPlan.items[planIndex] ?? null) : null;
 
-  const currentSkillIdx = SKILLS.findIndex((s) => s.id === selectedSkill);
-  const nextSkill =
-    currentSkillIdx < SKILLS.length - 1 ? SKILLS[currentSkillIdx + 1] : null;
+  const tagStyle = (tag: DailyPlanItem["tag"]) => {
+    if (tag === "Review")
+      return "bg-sky-100 text-sky-800 border border-sky-200";
+    if (tag === "Challenge")
+      return "bg-purple-100 text-purple-800 border border-purple-200";
+    return "bg-indigo-100 text-indigo-800 border border-indigo-200";
+  };
+
+  const tagLabel = (tag: DailyPlanItem["tag"]) => {
+    if (tag === "Review") return "🔄 Warm-Up Review";
+    if (tag === "Challenge") return "⚡ Bonus Challenge";
+    return "🎯 Today's Focus";
+  };
 
   return (
     <main className="min-h-screen bg-gradient-to-b from-sky-50 via-white to-amber-50/40 text-slate-900 p-4 sm:p-6 flex flex-col items-center">
@@ -385,7 +516,7 @@ export default function PracticePage() {
               {studentName ? `Hi, ${studentName}! 👋` : "Let's Practice Math!"}
             </h1>
             <p className="text-sm text-slate-500 font-medium">
-              Today&apos;s Adventure: {dailyGoal} questions
+              Today&apos;s Adventure: {sessionTotal} questions
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-sm font-bold">
@@ -428,26 +559,83 @@ export default function PracticePage() {
           </div>
         </header>
 
-        {/* Skill Picker */}
-        <section className="bg-white px-5 py-4 rounded-3xl shadow-sm border-2 border-sky-100 flex flex-wrap items-center justify-between gap-3">
-          <label
-            htmlFor="skill-select"
-            className="text-sm font-bold text-slate-700"
-          >
-            🎯 Skill:
-          </label>
-          <select
-            id="skill-select"
-            value={selectedSkill}
-            onChange={(e) => handleSkillChange(e.target.value as SkillId)}
-            className="flex-1 min-w-[220px] p-2.5 rounded-2xl border-2 border-sky-100 bg-sky-50/50 text-base font-semibold text-slate-800 focus:outline-none focus:border-indigo-400"
-          >
-            {SKILLS.map((s) => (
-              <option key={s.id} value={s.id}>
-                Level {s.level} — {s.label}
-              </option>
-            ))}
-          </select>
+        {/* Smart Daily Plan vs Manual Skill Picker */}
+        <section className="bg-white px-5 py-4 rounded-3xl shadow-sm border-2 border-sky-100 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex rounded-full bg-sky-50 p-1 border border-sky-100">
+              <button
+                type="button"
+                onClick={() => switchToMode("smart")}
+                className={`px-4 py-1.5 rounded-full text-sm font-bold transition cursor-pointer ${
+                  mode === "smart"
+                    ? "bg-indigo-600 text-white shadow-sm"
+                    : "text-slate-600 hover:text-indigo-700"
+                }`}
+              >
+                ✨ Today&apos;s Smart Plan
+              </button>
+              <button
+                type="button"
+                onClick={() => switchToMode("manual")}
+                className={`px-4 py-1.5 rounded-full text-sm font-bold transition cursor-pointer ${
+                  mode === "manual"
+                    ? "bg-indigo-600 text-white shadow-sm"
+                    : "text-slate-600 hover:text-indigo-700"
+                }`}
+              >
+                🎯 Pick a Skill
+              </button>
+            </div>
+
+            {mode === "smart" && smartPlan && (
+              <div className="flex flex-wrap gap-1.5 text-xs font-bold">
+                {smartPlan.reviewCount > 0 && (
+                  <span className="px-2.5 py-1 rounded-full bg-sky-50 text-sky-700">
+                    🔄 {smartPlan.reviewCount} Review
+                  </span>
+                )}
+                <span className="px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700">
+                  🎯 {smartPlan.focusCount} Focus
+                </span>
+                {smartPlan.challengeCount > 0 && (
+                  <span className="px-2.5 py-1 rounded-full bg-purple-50 text-purple-700">
+                    ⚡ {smartPlan.challengeCount} Challenge
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          {mode === "smart" && smartPlan ? (
+            <p className="text-sm text-slate-600">
+              Focus skill:{" "}
+              <strong className="text-indigo-700">
+                Level {smartPlan.focusSkill.level} —{" "}
+                {smartPlan.focusSkill.label}
+              </strong>
+            </p>
+          ) : (
+            <div className="flex flex-wrap items-center gap-3">
+              <label
+                htmlFor="skill-select"
+                className="text-sm font-bold text-slate-700"
+              >
+                Choose Skill:
+              </label>
+              <select
+                id="skill-select"
+                value={selectedSkill}
+                onChange={(e) => handleSkillChange(e.target.value as SkillId)}
+                className="flex-1 min-w-[220px] p-2.5 rounded-2xl border-2 border-sky-100 bg-sky-50/50 text-base font-semibold text-slate-800 focus:outline-none focus:border-indigo-400"
+              >
+                {CURRICULUM_SKILLS.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    Level {s.level} — {s.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </section>
 
         {/* Session Complete Screen OR Active Practice Card */}
@@ -458,33 +646,24 @@ export default function PracticePage() {
               You Did It{studentName ? `, ${studentName}` : ""}!
             </h2>
             <p className="text-lg text-slate-600">
-              You finished all <strong>{dailyGoal}</strong> questions with{" "}
+              You finished all <strong>{sessionTotal}</strong> questions with{" "}
               <strong>{accuracy}%</strong> accuracy and earned{" "}
               <strong>{points} stars</strong>!
             </p>
 
-            {isMastered && (
-              <div className="inline-block px-5 py-2 rounded-full bg-emerald-100 text-emerald-800 font-extrabold text-base">
-                🏆 Skill Mastered!
-              </div>
-            )}
-
             <div className="flex flex-wrap justify-center gap-3 pt-2">
-              {nextSkill && (
-                <button
-                  type="button"
-                  onClick={() => handleSkillChange(nextSkill.id)}
-                  className="px-6 py-3.5 rounded-2xl bg-indigo-600 text-white font-bold text-base hover:bg-indigo-700 transition cursor-pointer"
-                >
-                  Next Adventure: {nextSkill.label} →
-                </button>
-              )}
               <button
                 type="button"
-                onClick={() => handleSkillChange(selectedSkill)}
-                className="px-6 py-3.5 rounded-2xl bg-amber-100 text-amber-900 font-bold text-base hover:bg-amber-200 transition cursor-pointer"
+                onClick={() =>
+                  mode === "smart"
+                    ? startSmartSession(masteryRows, dailyGoal)
+                    : handleSkillChange(selectedSkill)
+                }
+                className="px-6 py-3.5 rounded-2xl bg-indigo-600 text-white font-bold text-base hover:bg-indigo-700 transition cursor-pointer"
               >
-                Play Again 🔄
+                {mode === "smart"
+                  ? "Start Next Smart Session →"
+                  : "Play Again 🔄"}
               </button>
               <Link
                 href="/parent"
@@ -501,8 +680,8 @@ export default function PracticePage() {
               <div className="space-y-2">
                 <div className="flex justify-between text-xs font-bold uppercase tracking-wider text-indigo-600">
                   <span>
-                    Question {Math.min(totalAnswered + 1, dailyGoal)} of{" "}
-                    {dailyGoal}
+                    Question {Math.min(totalAnswered + 1, sessionTotal)} of{" "}
+                    {sessionTotal}
                   </span>
                   <span>{progressPct}% Done</span>
                 </div>
@@ -513,6 +692,22 @@ export default function PracticePage() {
                   />
                 </div>
               </div>
+
+              {/* Current Question Tag (Review / Focus / Challenge) */}
+              {currentPlanItem && (
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <span
+                    className={`px-3 py-1 rounded-full text-xs font-extrabold ${tagStyle(
+                      currentPlanItem.tag,
+                    )}`}
+                  >
+                    {tagLabel(currentPlanItem.tag)}
+                  </span>
+                  <span className="text-xs font-semibold text-slate-500">
+                    {currentPlanItem.skillLabel}
+                  </span>
+                </div>
+              )}
 
               {/* Question Prompt, Read-Aloud Button & Visual Objects */}
               <div className="text-center space-y-4 py-2">
@@ -529,8 +724,8 @@ export default function PracticePage() {
                 <VisualMathHelper prompt={question.prompt} />
               </div>
 
-              {/* Quick-Tap Symbol Buttons for Comparison Skill */}
-              {selectedSkill === "L1_COMPARE_10" && !isLocked && (
+              {/* Quick-Tap Symbol Buttons whenever a Comparison question appears */}
+              {question.skillId === "L1_COMPARE_10" && !isLocked && (
                 <div className="flex justify-center gap-4">
                   {["<", "=", ">"].map((sym) => (
                     <button
@@ -571,10 +766,10 @@ export default function PracticePage() {
                 {feedback.type === "solution" ? (
                   <button
                     type="button"
-                    onClick={handleNextStep}
+                    onClick={() => advanceToNext(totalAnswered)}
                     className="px-7 py-4 rounded-2xl bg-indigo-600 text-white font-extrabold text-lg hover:bg-indigo-700 transition cursor-pointer shadow-sm"
                   >
-                    {totalAnswered >= dailyGoal
+                    {totalAnswered >= sessionTotal
                       ? "Finish! 🎉"
                       : "Next Question →"}
                   </button>
