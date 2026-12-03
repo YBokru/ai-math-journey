@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, FormEvent } from "react";
+import { useState, useEffect, useRef, FormEvent } from "react";
 import Link from "next/link";
 import {
   SkillId,
@@ -63,6 +63,9 @@ function VisualMathHelper({ prompt }: { prompt: string }) {
 }
 
 export default function PracticePage() {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const autoNextTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [studentId, setStudentId] = useState<string | null>(null);
   const [studentName, setStudentName] = useState<string | null>(null);
   const [dailyGoal, setDailyGoal] = useState(10);
@@ -85,6 +88,13 @@ export default function PracticePage() {
   const [streak, setStreak] = useState(0);
   const [isLoadingHint, setIsLoadingHint] = useState(false);
   const [sessionComplete, setSessionComplete] = useState(false);
+
+  const clearAutoNextTimer = () => {
+    if (autoNextTimerRef.current) {
+      clearTimeout(autoNextTimerRef.current);
+      autoNextTimerRef.current = null;
+    }
+  };
 
   useEffect(() => {
     const id = localStorage.getItem("activeStudentId");
@@ -126,8 +136,26 @@ export default function PracticePage() {
       window.speechSynthesis.onvoiceschanged = loadVoices;
     }
 
-    return () => stopSpeaking();
+    return () => {
+      clearAutoNextTimer();
+      stopSpeaking();
+    };
   }, []);
+
+  const isLocked =
+    isLoadingHint ||
+    feedback.type === "correct" ||
+    feedback.type === "solution";
+
+  // Keep cursor automatically focused in the answer box whenever input is active
+  useEffect(() => {
+    if (!sessionComplete && !isLocked && question) {
+      const focusTimer = setTimeout(() => {
+        inputRef.current?.focus();
+      }, 50);
+      return () => clearTimeout(focusTimer);
+    }
+  }, [question, isLocked, sessionComplete, feedback.type]);
 
   const toggleVoice = () => {
     const next = !voiceEnabled;
@@ -141,6 +169,7 @@ export default function PracticePage() {
   };
 
   const loadNextQuestion = (skill: SkillId, speakPrompt = false) => {
+    clearAutoNextTimer();
     stopSpeaking();
     const nextQ = generateQuestion(skill);
     setQuestion(nextQ);
@@ -157,6 +186,7 @@ export default function PracticePage() {
   }, [selectedSkill]);
 
   const handleSkillChange = (skill: SkillId) => {
+    clearAutoNextTimer();
     setSelectedSkill(skill);
     setTotalAnswered(0);
     setTotalCorrect(0);
@@ -165,6 +195,7 @@ export default function PracticePage() {
   };
 
   const handleNextStep = () => {
+    clearAutoNextTimer();
     if (totalAnswered >= dailyGoal) {
       setSessionComplete(true);
       if (voiceEnabled) {
@@ -248,6 +279,22 @@ export default function PracticePage() {
 
       if (voiceEnabled) speakText(praise, selectedVoice);
 
+      // Automatically move to the next question after a brief celebration pause
+      clearAutoNextTimer();
+      autoNextTimerRef.current = setTimeout(() => {
+        if (newTotal >= dailyGoal) {
+          setSessionComplete(true);
+          if (voiceEnabled) {
+            speakText(
+              `You did it${studentName ? `, ${studentName}` : ""}! You finished all ${dailyGoal} questions. Great job!`,
+              selectedVoice,
+            );
+          }
+        } else {
+          loadNextQuestion(selectedSkill, true);
+        }
+      }, 1400);
+
       await saveProgressToSupabase(
         question,
         answer,
@@ -262,6 +309,7 @@ export default function PracticePage() {
     const nextAttempt = attemptsOnCurrent + 1;
     setAttemptsOnCurrent(nextAttempt);
     setStreak(0);
+    setAnswer("");
 
     if (nextAttempt === 1 || nextAttempt === 2) {
       setIsLoadingHint(true);
@@ -326,10 +374,6 @@ export default function PracticePage() {
   const currentSkillIdx = SKILLS.findIndex((s) => s.id === selectedSkill);
   const nextSkill =
     currentSkillIdx < SKILLS.length - 1 ? SKILLS[currentSkillIdx + 1] : null;
-  const isLocked =
-    isLoadingHint ||
-    feedback.type === "correct" ||
-    feedback.type === "solution";
 
   return (
     <main className="min-h-screen bg-gradient-to-b from-sky-50 via-white to-amber-50/40 text-slate-900 p-4 sm:p-6 flex flex-col items-center">
@@ -492,7 +536,10 @@ export default function PracticePage() {
                     <button
                       key={sym}
                       type="button"
-                      onClick={() => setAnswer(sym)}
+                      onClick={() => {
+                        setAnswer(sym);
+                        inputRef.current?.focus();
+                      }}
                       className={`w-16 h-16 rounded-2xl text-3xl font-extrabold border-2 transition cursor-pointer ${
                         answer === sym
                           ? "bg-indigo-600 text-white border-indigo-600 scale-105"
@@ -511,6 +558,8 @@ export default function PracticePage() {
                 className="flex flex-col sm:flex-row gap-3"
               >
                 <input
+                  ref={inputRef}
+                  autoFocus
                   type="text"
                   value={answer}
                   onChange={(e) => setAnswer(e.target.value)}
@@ -519,7 +568,7 @@ export default function PracticePage() {
                   aria-label="Your answer"
                   className="flex-1 p-4 text-2xl font-bold text-center rounded-2xl border-2 border-sky-200 focus:border-indigo-500 focus:outline-none disabled:bg-slate-100"
                 />
-                {feedback.type === "correct" || feedback.type === "solution" ? (
+                {feedback.type === "solution" ? (
                   <button
                     type="button"
                     onClick={handleNextStep}
@@ -532,10 +581,14 @@ export default function PracticePage() {
                 ) : (
                   <button
                     type="submit"
-                    disabled={isLoadingHint}
+                    disabled={isLocked}
                     className="px-7 py-4 rounded-2xl bg-emerald-500 text-white font-extrabold text-lg hover:bg-emerald-600 transition cursor-pointer shadow-sm disabled:opacity-50"
                   >
-                    {isLoadingHint ? "Thinking..." : "Check Answer ✓"}
+                    {feedback.type === "correct"
+                      ? "Next up... ✨"
+                      : isLoadingHint
+                        ? "Thinking..."
+                        : "Check Answer ✓"}
                   </button>
                 )}
               </form>
